@@ -176,6 +176,14 @@ jobs:
       # ==========================
       # Build kernel
       # ==========================
+      - name: Strip KernelSU references
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          sed -i '/kernelsu/d' drivers/Kconfig || true
+          sed -i '/kernelsu/d' drivers/Makefile || true
+          sed -i '/CONFIG_KSU/d' arch/arm64/configs/mo-mt6853_defconfig || true
+          grep -c kernelsu drivers/Kconfig || echo "Kconfig clean"
       - name: Build kernel
         shell: bash
         run: |
