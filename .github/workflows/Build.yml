@@ -62,6 +62,18 @@ jobs:
             https://github.com/momo54181/android_kernel_oplus_mt6853 \
             android-kernel
       # ==========================
+      # Setup BakaSU（打补丁修编译，KSU 功能稍后关）
+      # ==========================
+      - name: Update BakaSU
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          rm -rf KernelSU
+          rm -rf NoMount
+          curl -LSs \
+            https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh \
+            | bash
+          curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash
+      # ==========================
       # Collect commit info
       # ==========================
       - name: Collect kernel information
@@ -176,29 +188,15 @@ jobs:
       # ==========================
       # Build kernel
       # ==========================
-      - name: Strip KernelSU references
+      - name: Disable KernelSU in defconfig
         shell: bash
         run: |
-          set +e
           cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
-          # 通用清理：删掉所有指向不存在文件的 Kconfig source 引用（kernelsu、nomount 等）
-          find . -name 'Kconfig*' | while read -r f; do
-            lines=$(grep -n '^[[:space:]]*source[[:space:]]\+"[^"]\+"' "$f" 2>/dev/null | while IFS=: read -r ln line; do
-              src=$(echo "$line" | sed -n 's/.*source[[:space:]]\+"\([^"]\+\)".*/\1/p')
-              [ -z "$src" ] && continue
-              case "$src" in \$*) continue;; esac
-              [ ! -e "$src" ] && echo "$ln"
-            done | sort -rn)
-            for ln in $lines; do
-              echo "drop dangling: $f:$ln"
-              sed -i "${ln}d" "$f"
-            done
-          done
-          sed -i '/kernelsu/d' drivers/Makefile 2>/dev/null
-          sed -i '/nomount/d' fs/Makefile 2>/dev/null
-          sed -i '/CONFIG_KSU/d; /NOMOUNT/d' arch/arm64/configs/mo-mt6853_defconfig 2>/dev/null
-          echo "strip done"
-          exit 0
+          # BakaSU/NoMount 补丁保留（修编译兼容性），但 KSU root 功能不进内核
+          DEF=arch/arm64/configs/mo-mt6853_defconfig
+          sed -i -E '/^(CONFIG_KSU|CONFIG_SUSFS|CONFIG_NOMOUNT)/d; /^# (CONFIG_KSU|CONFIG_SUSFS|CONFIG_NOMOUNT)/d' "$DEF" || true
+          echo "# CONFIG_KSU is not set" >> "$DEF"
+          grep -c -i "ksu\|susfs" "$DEF" || echo "defconfig clean"
       - name: Build kernel
         shell: bash
         run: |
