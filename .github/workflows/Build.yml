@@ -179,24 +179,26 @@ jobs:
       - name: Strip KernelSU references
         shell: bash
         run: |
+          set +e
           cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
           # 通用清理：删掉所有指向不存在文件的 Kconfig source 引用（kernelsu、nomount 等）
           find . -name 'Kconfig*' | while read -r f; do
-            grep -n '^\s*source\s\+"[^"]\+"' "$f" 2>/dev/null | while IFS=: read -r ln line; do
-              src=$(echo "$line" | sed -n 's/.*source\s\+"\([^"]\+\)".*/\1/p')
+            lines=$(grep -n '^[[:space:]]*source[[:space:]]\+"[^"]\+"' "$f" 2>/dev/null | while IFS=: read -r ln line; do
+              src=$(echo "$line" | sed -n 's/.*source[[:space:]]\+"\([^"]\+\)".*/\1/p')
               [ -z "$src" ] && continue
               case "$src" in \$*) continue;; esac
-              if [ ! -e "$src" ]; then
-                echo "drop dangling: $f:$ln -> $src"
-                sed -i "${ln}d" "$f"
-              fi
+              [ ! -e "$src" ] && echo "$ln"
+            done | sort -rn)
+            for ln in $lines; do
+              echo "drop dangling: $f:$ln"
+              sed -i "${ln}d" "$f"
             done
           done
-          sed -i '/kernelsu/d' drivers/Makefile || true
-          sed -i '/nomount/d' fs/Makefile || true
-          sed -i '/CONFIG_KSU/d' arch/arm64/configs/mo-mt6853_defconfig || true
-          sed -i '/NOMOUNT/d' arch/arm64/configs/mo-mt6853_defconfig || true
-          grep -c kernelsu drivers/Kconfig || echo "Kconfig clean"
+          sed -i '/kernelsu/d' drivers/Makefile 2>/dev/null
+          sed -i '/nomount/d' fs/Makefile 2>/dev/null
+          sed -i '/CONFIG_KSU/d; /NOMOUNT/d' arch/arm64/configs/mo-mt6853_defconfig 2>/dev/null
+          echo "strip done"
+          exit 0
       - name: Build kernel
         shell: bash
         run: |
