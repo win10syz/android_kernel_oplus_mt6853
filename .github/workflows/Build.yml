@@ -197,6 +197,44 @@ jobs:
           sed -i -E '/^(CONFIG_KSU|CONFIG_SUSFS|CONFIG_NOMOUNT)/d; /^# (CONFIG_KSU|CONFIG_SUSFS|CONFIG_NOMOUNT)/d' "$DEF" || true
           echo "# CONFIG_KSU is not set" >> "$DEF"
           grep -c -i "ksu\|susfs" "$DEF" || echo "defconfig clean"
+      # ==========================
+      # Nop oplus_root_check（C17 的 init 通过 reboot syscall 触发它强制重启到 fastboot）
+      # ==========================
+      - name: Neuter oplus_root_check
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          set +e
+          echo "=== 定位 oplus_root_check ==="
+          grep -rn "oplus_root_check" --include="*.c" --include="*.h" . | head -20
+          echo "=== patch ==="
+          python3 - <<'PYEOF'
+          import re, glob
+          patched = 0
+          for f in glob.glob('**/*.c', recursive=True) + glob.glob('**/*.h', recursive=True):
+              try:
+                  s = open(f, encoding='utf-8', errors='ignore').read()
+              except Exception:
+                  continue
+              if 'oplus_root_check' not in s:
+                  continue
+              # 找函数定义（非声明）：返回类型 + 名字 + (参数) + {
+              m = re.search(r'^[\w\s\*]+\boplus_root_check\s*\([^;{}]*\)\s*\{', s, re.M)
+              if not m:
+                  continue
+              # 在 { 后插入 return（int 类函数返回 0，void 直接 return）
+              head = m.group(0)
+              if re.match(r'^\s*void\b', head):
+                  inject = '\n\treturn;\n'
+              else:
+                  inject = '\n\treturn 0;\n'
+              s = s[:m.end()] + inject + s[m.end():]
+              open(f, 'w', encoding='utf-8').write(s)
+              print('PATCHED:', f)
+              patched += 1
+          print('patched files:', patched)
+          PYEOF
+          echo "=== done（即使没 patch 到也继续，先看 grep 结果）==="
       - name: Build kernel
         shell: bash
         run: |
