@@ -188,15 +188,7 @@ jobs:
       # ==========================
       # Build kernel
       # ==========================
-      - name: Disable KernelSU in defconfig
-        shell: bash
-        run: |
-          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
-          # BakaSU/NoMount 补丁保留（修编译兼容性），但 KSU root 功能不进内核
-          DEF=arch/arm64/configs/mo-mt6853_defconfig
-          sed -i -E '/^(CONFIG_KSU|CONFIG_SUSFS|CONFIG_NOMOUNT)/d; /^# (CONFIG_KSU|CONFIG_SUSFS|CONFIG_NOMOUNT)/d' "$DEF" || true
-          echo "# CONFIG_KSU is not set" >> "$DEF"
-          grep -c -i "ksu\|susfs" "$DEF" || echo "defconfig clean"
+
       # ==========================
       # Nop oplus_root_check（C17 的 init 通过 reboot syscall 触发它强制重启到 fastboot）
       # ==========================
