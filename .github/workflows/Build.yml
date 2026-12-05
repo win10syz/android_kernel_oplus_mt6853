@@ -238,17 +238,20 @@ jobs:
       # ==========================
       - name: Binary patch oplus_root_check
         shell: bash
+        continue-on-error: true
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
           export PATH=${{ steps.compiler.outputs.path }}:$GITHUB_WORKSPACE/kernel_workspace/gcc64/bin:$GITHUB_WORKSPACE/kernel_workspace/gcc32/bin:$PATH
-          # 用 nm 找 oplus_root_check 地址
-          ADDR=$(nm out/vmlinux | grep " oplus_root_check$" | head -1 | awk '{print $1}')
-          echo "oplus_root_check address: 0x$ADDR"
+          # 用 nm 找 oplus_root_check（多种变体）
+          echo "=== nm 搜 oplus_root_check ==="
+          nm out/vmlinux 2>/dev/null | grep -i "oplus_root_check" | head -10
+          ADDR=$(nm out/vmlinux 2>/dev/null | grep -i "oplus_root_check" | head -1 | awk '{print $1}')
+          echo "oplus_root_check address: ${ADDR:-NOT_FOUND}"
           if [ -z "$ADDR" ]; then
-            echo "WARNING: oplus_root_check not found in vmlinux!"
+            echo "WARNING: oplus_root_check not found, skipping patch"
             exit 0
           fi
-          # Python patch: 把函数第一条指令改成 RET (ARM64: 0xD65F03C0)
+          # Python patch
           python3 -c "
           import struct
           addr = int('$ADDR', 16)
@@ -257,26 +260,23 @@ jobs:
               orig = f.read(4)
               print('orig instruction:', orig.hex())
               f.seek(addr)
-              f.write(struct.pack('<I', 0xD65F03C0))  # RET
+              f.write(struct.pack('<I', 0xD65F03C0))
               print('patched to RET')
           "
-          # 从 patched vmlinux 重新生成 Image
-          objcopy -O binary out/vmlinux out/arch/arm64/boot/Image
-          echo "Image regenerated from patched vmlinux"
-          # 重新压缩 + 拼接 dtb
+          # 重新生成 Image.gz-dtb
+          OBJCOPY=$(which aarch64-linux-android-objcopy 2>/dev/null || which objcopy 2>/dev/null || echo llvm-objcopy)
+          echo "objcopy: $OBJCOPY"
+          $OBJCOPY -O binary out/vmlinux out/arch/arm64/boot/Image
           cd out/arch/arm64/boot
-          gzip -c Image > Image.gz
-          # 找 dtb（在 out/arch/arm64/boot/dts/ 下）
-          DTB=$(find . -name "*.dtb" | head -1)
-          echo "DTB: $DTB"
+          gzip -f Image
+          DTB=$(find . -name "*.dtb" 2>/dev/null | head -1)
+          echo "DTB: ${DTB:-NOT_FOUND}"
           if [ -n "$DTB" ]; then
             cat Image.gz "$DTB" > Image.gz-dtb
-            echo "Image.gz-dtb regenerated"
           else
-            echo "WARNING: no DTB found, keeping Image.gz only"
             cp Image.gz Image.gz-dtb
           fi
-          ls -la Image.gz-dtb
+          echo "Image.gz-dtb patched: $(stat -c%s Image.gz-dtb) bytes"
       # ==========================
       # Build AnyKernel3
       # ==========================
