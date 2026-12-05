@@ -186,11 +186,24 @@ jobs:
           export PATH=${{ steps.compiler.outputs.path }}:$PATH
           clang --version
       # ==========================
-      # Build kernel
+      # Enable BPF（Android 17 必需，4.14 内核默认不开）
       # ==========================
-
+      - name: Enable BPF in defconfig
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          DEF=arch/arm64/configs/mo-mt6853_defconfig
+          echo "CONFIG_BPF_SYSCALL=y" >> "$DEF"
+          echo "CONFIG_BPF_JIT=y" >> "$DEF"
+          echo "CONFIG_BPF_JIT_ALWAYS_ON=y" >> "$DEF"
+          echo "CONFIG_CGROUP_BPF=y" >> "$DEF"
+          echo "CONFIG_NET_CLS_BPF=y" >> "$DEF"
+          echo "CONFIG_NET_ACT_BPF=y" >> "$DEF"
+          echo "CONFIG_HAVE_EBPF_JIT=y" >> "$DEF"
+          echo "Added BPF configs:"
+          grep -i bpf "$DEF"
       # ==========================
-      # Nop oplus_root_check（C17 的 init 通过 reboot syscall 触发它强制重启到 fastboot）
+      # Neuter oplus_root_check（源码级，备用）
       # ==========================
       - name: Neuter oplus_root_check (source-level, may fail)
         shell: bash
