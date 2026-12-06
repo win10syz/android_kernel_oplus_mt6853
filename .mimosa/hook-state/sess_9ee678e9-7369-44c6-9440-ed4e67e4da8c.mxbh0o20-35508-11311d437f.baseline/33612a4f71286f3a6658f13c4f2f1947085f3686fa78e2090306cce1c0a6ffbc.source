@@ -1,0 +1,358 @@
+name: MT6853-Kernel-A12
+
+on:
+  push:
+    branches:
+      - kernel-main
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Select kernel branch"
+        required: true
+        default: "kernel-main"
+  schedule:
+    - cron: "0 0 1 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      # ==========================
+      # Install dependencies
+      # ==========================
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+            git \
+            make \
+            bc \
+            bison \
+            flex \
+            ccache \
+            openssl \
+            zip \
+            unzip \
+            kmod \
+            cpio \
+            libelf-dev \
+            libssl-dev \
+            libtfm-dev \
+            device-tree-compiler \
+            curl \
+            wget \
+            python3 \
+            python2 \
+            binutils \
+            binutils-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi
+          mkdir -p $GITHUB_WORKSPACE/kernel_workspace
+      # ==========================
+      # Clone kernel source
+      # ==========================
+      - name: Download kernel source
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          git clone \
+            -b ${{ github.event.inputs.branch || 'kernel-main' }} \
+            --depth=10 \
+            https://github.com/momo54181/android_kernel_oplus_mt6853 \
+            android-kernel
+      # ==========================
+      # Setup BakaSU（打补丁修编译，KSU 功能稍后关）
+      # ==========================
+      - name: Update BakaSU
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          rm -rf KernelSU
+          rm -rf NoMount
+          curl -LSs \
+            https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh \
+            | bash
+          curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash
+      # ==========================
+      # Collect commit info
+      # ==========================
+      - name: Collect kernel information
+        id: buildinfo
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          echo "kernel_commit=$(git rev-parse --short HEAD)" \
+            >> $GITHUB_OUTPUT
+          echo "commits<<EOF" \
+            >> $GITHUB_OUTPUT
+          git log \
+            --oneline \
+            -10 \
+            >> $GITHUB_OUTPUT
+          echo "EOF" \
+            >> $GITHUB_OUTPUT
+      # ==========================
+      # Setup swap
+      # ==========================
+      - name: Setup swap
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo fallocate \
+            -l 8G \
+            /swapfile \
+            || sudo dd \
+              if=/dev/zero \
+              of=/swapfile \
+              bs=1M \
+              count=8192 \
+              status=progress
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+      # ==========================
+      # GCC 4.9
+      # ==========================
+      - name: Download GCC 4.9
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          mkdir gcc64
+          wget -q -O gcc64.tar.gz \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-12.1.0_r27.tar.gz
+          tar -xf gcc64.tar.gz \
+            -C gcc64
+          mkdir gcc32
+          wget -q -O gcc32.tar.gz \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/+archive/refs/tags/android-12.1.0_r27.tar.gz
+          tar -xf gcc32.tar.gz \
+            -C gcc32
+      # ==========================
+      # Clang21 (NDK r29)
+      # ==========================
+      - name: Cache clang21
+        uses: actions/cache@v4
+        with:
+          path: kernel_workspace/clang21
+          key: clang21-ndk-r28c
+      - name: Download clang21
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/kernel_workspace/clang21" ]; then
+            exit 0
+          fi
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          wget -q \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q android-ndk-r29-linux.zip
+          mv android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64 \
+            clang21
+          rm android-ndk-r29-linux.zip
+      # ==========================
+      # Clang11 (for vanilla branch)
+      # ==========================
+      - name: Cache clang11
+        uses: actions/cache@v4
+        with:
+          path: kernel_workspace/clang11
+          key: clang11-crdroid-6443078
+      - name: Download clang11
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/kernel_workspace/clang11" ]; then
+            exit 0
+          fi
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          git clone --depth=1 \
+            https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078 \
+            clang11
+      # ==========================
+      # Select compiler
+      # ==========================
+      - name: Select compiler
+        id: compiler
+        shell: bash
+        run: |
+          BRANCH="${{ github.event.inputs.branch || 'kernel-main' }}"
+          if [[ "$BRANCH" == *"vanilla"* ]]; then
+            echo "clang=clang11" >> $GITHUB_OUTPUT
+            echo "path=$GITHUB_WORKSPACE/kernel_workspace/clang11/bin" \
+              >> $GITHUB_OUTPUT
+          else
+            echo "clang=clang21" >> $GITHUB_OUTPUT
+            echo "path=$GITHUB_WORKSPACE/kernel_workspace/clang21/bin" \
+              >> $GITHUB_OUTPUT
+          fi
+      - name: Check compiler
+        run: |
+          export PATH=${{ steps.compiler.outputs.path }}:$PATH
+          clang --version
+      # ==========================
+      # Enable BPF（Android 17 必需，4.14 内核默认不开）
+      # ==========================
+      - name: Enable BPF in defconfig
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          DEF=arch/arm64/configs/mo-mt6853_defconfig
+          echo "CONFIG_BPF_SYSCALL=y" >> "$DEF"
+          echo "CONFIG_BPF_JIT=y" >> "$DEF"
+          echo "CONFIG_BPF_JIT_ALWAYS_ON=y" >> "$DEF"
+          echo "CONFIG_CGROUP_BPF=y" >> "$DEF"
+          echo "CONFIG_NET_CLS_BPF=y" >> "$DEF"
+          echo "CONFIG_NET_ACT_BPF=y" >> "$DEF"
+          echo "CONFIG_HAVE_EBPF_JIT=y" >> "$DEF"
+          echo "Added BPF configs:"
+          grep -i bpf "$DEF"
+      # ==========================
+      # Neuter oplus_root_check（源码级，备用）
+      # ==========================
+      - name: Neuter oplus_root_check (source-level, may fail)
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          set +e
+          echo "=== 源码级 patch（备用，主要靠编译后的 binary patch）==="
+          grep -rn "oplus_root_check" --include="*.c" --include="*.h" --include="*.S" . | head -20
+          echo "=== done ==="
+      - name: Build kernel
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          export PATH=${{ steps.compiler.outputs.path }}:$GITHUB_WORKSPACE/kernel_workspace/gcc64/bin:$GITHUB_WORKSPACE/kernel_workspace/gcc32/bin:$PATH
+          echo "Compiler:"
+          clang --version
+          make -s \
+            O=out \
+            ARCH=arm64 \
+            mo-mt6853_defconfig
+          make -j$(nproc --all) \
+            O=out \
+            ARCH=arm64 \
+            CC="ccache clang" \
+            LLVM_IAS=0 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+            LD=ld.lld
+      # ==========================
+      # Binary patch oplus_root_check（编译后用 nm 找地址，直接 patch vmlinux 二进制）
+      # ==========================
+      - name: Binary patch oplus_root_check
+        shell: bash
+        continue-on-error: true
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+          export PATH=${{ steps.compiler.outputs.path }}:$GITHUB_WORKSPACE/kernel_workspace/gcc64/bin:$GITHUB_WORKSPACE/kernel_workspace/gcc32/bin:$PATH
+          # 用 nm 找 oplus_root_check（多种变体）
+          echo "=== nm 搜 oplus_root_check ==="
+          nm out/vmlinux 2>/dev/null | grep -i "oplus_root_check" | head -10
+          ADDR=$(nm out/vmlinux 2>/dev/null | grep -i "oplus_root_check" | head -1 | awk '{print $1}')
+          echo "oplus_root_check address: ${ADDR:-NOT_FOUND}"
+          if [ -z "$ADDR" ]; then
+            echo "WARNING: oplus_root_check not found, skipping patch"
+            exit 0
+          fi
+          # Python patch
+          python3 -c "
+          import struct
+          addr = int('$ADDR', 16)
+          with open('out/vmlinux', 'r+b') as f:
+              f.seek(addr)
+              orig = f.read(4)
+              print('orig instruction:', orig.hex())
+              f.seek(addr)
+              f.write(struct.pack('<I', 0xD65F03C0))
+              print('patched to RET')
+          "
+          # 重新生成 Image.gz-dtb
+          OBJCOPY=$(which aarch64-linux-android-objcopy 2>/dev/null || which objcopy 2>/dev/null || echo llvm-objcopy)
+          echo "objcopy: $OBJCOPY"
+          $OBJCOPY -O binary out/vmlinux out/arch/arm64/boot/Image
+          cd out/arch/arm64/boot
+          gzip -f Image
+          DTB=$(find . -name "*.dtb" 2>/dev/null | head -1)
+          echo "DTB: ${DTB:-NOT_FOUND}"
+          if [ -n "$DTB" ]; then
+            cat Image.gz "$DTB" > Image.gz-dtb
+          else
+            cp Image.gz Image.gz-dtb
+          fi
+          echo "Image.gz-dtb patched: $(stat -c%s Image.gz-dtb) bytes"
+      # ==========================
+      # Build AnyKernel3
+      # ==========================
+      - name: Build AnyKernel3
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          git clone --depth=1 \
+            https://github.com/momo54181/AnyKernel3
+          sed -i \
+            's/do.devicecheck=1/do.devicecheck=0/g' \
+            AnyKernel3/anykernel.sh
+          sed -i \
+            's/is_slot_device=0;/is_slot_device=auto;/g' \
+            AnyKernel3/anykernel.sh
+          cp \
+            android-kernel/out/arch/arm64/boot/Image.gz-dtb \
+            AnyKernel3/
+          rm -rf \
+            AnyKernel3/.git \
+            AnyKernel3/README.md
+          cd AnyKernel3
+          zip -r \
+            ../MT6853-${{ github.event.inputs.branch || 'kernel-main' }}-AnyKernel3.zip \
+            .
+      # ==========================
+      # Upload AnyKernel3
+      # ==========================
+      - name: Upload AnyKernel3
+        uses: actions/upload-artifact@v4
+        with:
+          name: MT6853-AnyKernel3
+          path: |
+            kernel_workspace/MT6853-*-AnyKernel3.zip
+      # ==========================
+      # Upload Image
+      # ==========================
+      - name: Upload kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: MT6853-Image.gz-dtb
+          path: |
+            kernel_workspace/android-kernel/out/arch/arm64/boot/Image.gz-dtb
+      # ==========================
+      # Release
+      # ==========================
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: MT6853-${{ github.event.inputs.branch || 'kernel-main' }}-${{ github.run_id }}
+          name: MT6853 Kernel ${{ github.event.inputs.branch || 'kernel-main' }}
+          body: |
+            ## MT6853 Kernel Build
+            Branch:
+            ```
+            ${{ github.event.inputs.branch || 'kernel-main' }}
+            ```
+            Compiler:
+            ```
+            ${{ steps.compiler.outputs.clang }}
+            ```
+            Kernel Commit:
+            ```
+            ${{ steps.buildinfo.outputs.kernel_commit }}
+            ```
+            ### Latest 10 Commits
+            ```
+            ${{ steps.buildinfo.outputs.commits }}
+            ```
+            ---
+            Build:
+            ```
+            Android 12
+            MT6853
+            Vanilla (no root, with BPF)
+            ```
+          files: |
+            kernel_workspace/MT6853-*-AnyKernel3.zip
+            kernel_workspace/android-kernel/out/arch/arm64/boot/Image.gz-dtb

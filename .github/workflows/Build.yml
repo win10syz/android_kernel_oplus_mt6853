@@ -234,34 +234,51 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-androideabi- \
             LD=ld.lld
       # ==========================
-      # Binary patch oplus_root_check（编译后用 nm 找地址，直接 patch vmlinux 二进制）
+      # Binary patch oplus_root_check（nm 虚拟地址 -> readelf 换算文件偏移 -> 写 RET）
       # ==========================
       - name: Binary patch oplus_root_check
         shell: bash
-        continue-on-error: true
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
           export PATH=${{ steps.compiler.outputs.path }}:$GITHUB_WORKSPACE/kernel_workspace/gcc64/bin:$GITHUB_WORKSPACE/kernel_workspace/gcc32/bin:$PATH
-          # 用 nm 找 oplus_root_check（多种变体）
           echo "=== nm 搜 oplus_root_check ==="
           nm out/vmlinux 2>/dev/null | grep -i "oplus_root_check" | head -10
           ADDR=$(nm out/vmlinux 2>/dev/null | grep -i "oplus_root_check" | head -1 | awk '{print $1}')
-          echo "oplus_root_check address: ${ADDR:-NOT_FOUND}"
+          echo "oplus_root_check vaddr: ${ADDR:-NOT_FOUND}"
           if [ -z "$ADDR" ]; then
-            echo "WARNING: oplus_root_check not found, skipping patch"
-            exit 0
+            echo "ERROR: oplus_root_check not found in vmlinux"
+            exit 1
           fi
-          # Python patch
+          # vaddr -> file offset（用 readelf -S 段表换算），patch 后读回验证
           python3 -c "
-          import struct
-          addr = int('$ADDR', 16)
+          import struct, subprocess, sys
+          vaddr = int('$ADDR', 16)
+          out = subprocess.check_output(['readelf', '-S', 'out/vmlinux'], text=True)
+          sec = None
+          for line in out.splitlines():
+              p = line.split()
+              if len(p) >= 7 and p[0].startswith('['):
+                  try:
+                      sh_addr = int(p[3], 16); sh_off = int(p[4], 16); sh_size = int(p[5], 16)
+                  except ValueError:
+                      continue
+                  if sh_addr <= vaddr < sh_addr + sh_size:
+                      sec = (sh_addr, sh_off); break
+          if not sec:
+              print('ERROR: no section for vaddr %x' % vaddr); sys.exit(1)
+          off = sec[1] + (vaddr - sec[0])
+          print('vaddr=%x -> file offset=%x' % (vaddr, off))
           with open('out/vmlinux', 'r+b') as f:
-              f.seek(addr)
+              f.seek(off)
               orig = f.read(4)
               print('orig instruction:', orig.hex())
-              f.seek(addr)
+              f.seek(off)
               f.write(struct.pack('<I', 0xD65F03C0))
-              print('patched to RET')
+              f.seek(off)
+              chk = f.read(4)
+              print('after patch:', chk.hex())
+              assert chk == struct.pack('<I', 0xD65F03C0), 'patch verify FAILED'
+              print('patched to RET (verified)')
           "
           # 重新生成 Image.gz-dtb
           OBJCOPY=$(which aarch64-linux-android-objcopy 2>/dev/null || which objcopy 2>/dev/null || echo llvm-objcopy)
